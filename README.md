@@ -45,9 +45,9 @@ porto/
 # 1. Buat sesi GPU T4 lewat Google Colab CLI
 colab new -s studio-v44 --gpu T4
 
-# 2. Kemas foto dari 01_input/ menjadi zip lalu unggah ke /content/ah14_in.zip
+# 2. Kemas foto dari 01_input/ menjadi zip lalu unggah ke /content/input_v44.zip
 zip -j /tmp/input_v44.zip 01_input/*.jpg 01_input/*.jpeg 01_input/*.png
-colab upload -s studio-v44 /tmp/input_v44.zip /content/ah14_in.zip
+colab upload -s studio-v44 /tmp/input_v44.zip /content/input_v44.zip
 
 # 3. Jalankan Studio Master v4.4 di GPU T4 (model ONNX terunduh otomatis)
 colab exec -s studio-v44 --timeout 600 -f studio/studio_pasfoto_v44_colab.py

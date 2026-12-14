@@ -8,16 +8,16 @@ Fixes ALL 6 issues from the 800% per-eye + hotspot audit (editor_to_sharpener_di
        blending 78-92% Pure Optical RL Deconvolution (opt_roi)!
      - Adaptive Post-Step-5 eye guard: dark iris/pupil (orig L* < 32) clamped to pos_lim <= +1.2 L*!
   2. V43-CRIT-02 & V43-MAJ-04 (Flag Diagonal Stripes & Crunchy Nametag/OSIS):
-     - Entire lower chest/uniform zone (y > 60% H): w_esr <= 0.25 (75% Pure Optical RL!)
-       AND excluded 88% from Step 5 Output Acutance Sharpening!
+     - Entire lower chest/uniform zone (y > 60% H): w_esr <= 0.24 (76%+ Pure Optical RL!)
+       AND excluded 90% from Step 5 Output Acutance Sharpening!
   3. V43-MAJ-03 (Synthetic Slanted Eyebrows & Nostril Rim Glow):
-     - Eyebrows (brows_512) protected with >=72% Pure Optical RL (<=28% CodeFormer) + 80% Step 5 exclusion!
-     - Dark nostril openings protected with 75% Pure Optical RL + Step 5 exclusion!
+     - Eyebrows (brows_512) protected with >=72% Pure Optical RL (<=28% CodeFormer) + 85% Step 5 exclusion!
+     - Dark nostril openings protected with 78% Pure Optical RL + Step 5 exclusion!
   4. V43-MED-05 (Wispy Forehead Hair & Crown Halo on ah4 + Forehead Mole on ah3):
      - Bare-hair: NO cv2.erode(hair_512, 3x3); full hair + wispy forehead strands + crown halo edge
-       protected with 75% optical/orig blend & 90% Step 5 acutance exclusion!
+       protected with 78% optical/orig blend & 90% Step 5 acutance exclusion!
      - Explicit facial mole detector (m_mole_global): 90% excluded from CodeFormer, 80% orig + 20% opt_roi,
-       100% excluded from Step 5 acutance, Post-Step-5 soft-knee [-2.0, +1.5] L*!
+       100% excluded from Step 5 acutance, Post-Step-5 soft-knee [-1.8, +1.4] L*!
   5. V43-QA-06 (Mandatory 800% Per-Eye Individual QA + iris_dark_bright_p99 <= +1.5 L*):
      - Generates dedicated 800% Left Eye + 800% Right Eye + 400% Brows/Nostrils + 400% Chest/Mole/Hair QA sheet!
 """
@@ -57,8 +57,12 @@ if not has_cuda_pkg:
         "nvidia-cublas-cu12",
         "nvidia-cudnn-cu12",
         "nvidia-cufft-cu12",
-        "scikit-image",
     ])
+
+try:
+    import skimage as _skimage  # noqa: F401
+except Exception:
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "scikit-image"])
 
 lib_dirs = []
 for sp in sys.path:
@@ -89,7 +93,7 @@ for pat in [
 import cv2
 import numpy as np
 import onnxruntime as ort
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageCms, ImageDraw, ImageOps
 from PIL.TiffImagePlugin import IFDRational
 from skimage import registration
 
@@ -109,9 +113,11 @@ OUT_DIR = WORK_DIR / "out"
 QA_DIR = WORK_DIR / "qa"
 for d in (IN_DIR, MODELS_DIR, OUT_DIR, QA_DIR):
     d.mkdir(parents=True, exist_ok=True)
-if Path("/content/ah14_in.zip").exists():
-    with zipfile.ZipFile("/content/ah14_in.zip") as _zf:
-        _zf.extractall(IN_DIR)
+for zip_cand in (Path("/content/input_v44.zip"), Path("/content/ah14_in.zip")):
+    if zip_cand.exists():
+        with zipfile.ZipFile(zip_cand) as _zf:
+            _zf.extractall(IN_DIR)
+        break
 
 MODEL_SPECS = {
     "face_detection_yunet_2023mar.onnx": ("https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx", 150_000),
@@ -130,6 +136,8 @@ for fname, (url, min_b) in MODEL_SPECS.items():
     assert tmp.stat().st_size >= min_b
     tmp.replace(dst)
     print(f"[MODEL OK] {fname} ({dst.stat().st_size / 1e6:.1f} MB)", flush=True)
+
+SRGB_ICC_FALLBACK = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
 
 FFHQ_512 = np.array(
     [
@@ -307,13 +315,14 @@ def process_one_v44(models: PasFotoGPUModels, src_path: Path, out_dir: Path, qa_
     t0 = time.time()
     stem = src_path.stem
     with Image.open(src_path) as raw:
-        icc = raw.info.get("icc_profile")
-        base_dpi = int(round(float(raw.info.get("dpi", (762, 762))[0])))
+        icc = raw.info.get("icc_profile") or SRGB_ICC_FALLBACK
+        raw_dpi = raw.info.get("dpi")
+        base_dpi = int(round(float(raw_dpi[0]))) if (raw_dpi and float(raw_dpi[0]) >= 150) else 0
         im = ImageOps.exif_transpose(raw).convert("RGB")
         orig_u8 = np.asarray(im)
         h, w = orig_u8.shape[:2]
         tw, th = w * 2, h * 2
-        dpi_2x = base_dpi * 2
+        dpi_2x = base_dpi * 2 if base_dpi > 0 else 300
         exif_2x = build_synced_print_exif(raw, tw, th, dpi=dpi_2x)
 
     orig_f = orig_u8.astype(np.float32) / 255.0
@@ -405,7 +414,7 @@ def process_one_v44(models: PasFotoGPUModels, src_path: Path, out_dir: Path, qa_
 
         # Masks for eyes, dark iris/pupil, brows, mouth, nostrils, moles, and hair boundary
         m_eyes_r = cv2.GaussianBlur(warp_r(cv2.dilate(eyes_512, np.ones((21, 21), np.uint8))), (0, 0), 4.0)
-        m_iris_dark_r = m_eyes_r * smoothstep(35.0, 22.0, lab_or[:, :, 0])
+        m_iris_dark_r = m_eyes_r * (1.0 - smoothstep(22.0, 35.0, lab_or[:, :, 0]))
         m_brows_r = cv2.GaussianBlur(warp_r(cv2.dilate(brows_512, np.ones((11, 11), np.uint8))), (0, 0), 3.5)
         m_mouth_r = cv2.GaussianBlur(warp_r(cv2.dilate(lips_512, np.ones((19, 19), np.uint8))), (0, 0), 4.0)
 
@@ -566,42 +575,52 @@ def process_one_v44(models: PasFotoGPUModels, src_path: Path, out_dir: Path, qa_
         with Image.open(pchk) as c:
             assert int(round(float(c.getexif().get(282, 0)))) == dpi_2x, f"EXIF DPI gagal di {pchk.name}"
 
-    # V43-QA-06 MANDATORY 800% PER-EYE INDIVIDUAL QA SHEET (Left Eye 800%, Right Eye 800%, Brows/Nostrils, Chest/Mole/Hair)!
+    # V43-QA-06 MANDATORY 800% PER-EYE INDIVIDUAL QA SHEET (proportional & safe even if faces == [])!
     im_orig = Image.fromarray(cv2.resize(orig_u8, (tw, th), interpolation=cv2.INTER_LANCZOS4), mode="RGB")
-    bx, by, bw, bh = [float(v) for v in faces[0][0]]
-    pts2 = faces[0][1] * 2.0
-    lex, ley = float(pts2[0, 0]), float(pts2[0, 1])
-    rex, rey = float(pts2[1, 0]), float(pts2[1, 1])
-    ew, eh = int(bw * 0.42 * 2), int(bh * 0.22 * 2)
-    le_box = (max(0, int(lex - ew)), max(0, int(ley - eh)), min(tw, int(lex + ew)), min(th, int(ley + eh)))
-    re_box = (max(0, int(rex - ew)), max(0, int(rey - eh)), min(tw, int(rex + ew)), min(th, int(rey + eh)))
-    brows_box = (max(0, int((bx + bw * 0.05) * 2)), max(0, int((by + bh * 0.14) * 2)), min(tw, int((bx + bw * 0.95) * 2)), min(th, int((by + bh * 0.46) * 2)))
-    if stem == "ah3":
-        extra_box = (1180, 1620, 1540, 1900)
-        extra_title = f"{stem}: 400% WHITE FLAG (ZERO STRIPES) ORIG vs v4.4"
-    elif stem == "ah4":
-        extra_box = (520, 40, 1200, 440)
-        extra_title = f"{stem}: 400% FOREHEAD/CROWN HAIR ORIG vs v4.4"
-    else:
-        extra_box = (140, 1600, 920, 2120)
-        extra_title = f"{stem}: 400% NAMETAG & TIE ORIG vs v4.4"
-
+    chest_box = (
+        max(0, int(tw * 0.10)),
+        max(0, int(th * 0.68)),
+        min(tw, int(tw * 0.65)),
+        min(th, int(th * 0.94)),
+    )
     pw, ph = 460, 340
     canvas = Image.new("RGB", (2 * (pw * 2 + 18) + 12, 2 * (ph + 30) + 12), (18, 18, 22))
     draw = ImageDraw.Draw(canvas)
-    panels = [
-        (f"{stem}: 800% LEFT EYE (VIEWER LEFT) ORIG vs v4.4", le_box),
-        (f"{stem}: 800% RIGHT EYE (VIEWER RIGHT) ORIG vs v4.4", re_box),
-        (f"{stem}: 400% BROWS & FOREHEAD MOLE ORIG vs v4.4", brows_box),
-        (extra_title, extra_box),
-    ]
-    for pi, (ptitle, pbox) in enumerate(panels):
+    if faces:
+        bx, by, bw, bh = [float(v) for v in faces[0][0]]
+        pts2 = faces[0][1] * 2.0
+        lex, ley = float(pts2[0, 0]), float(pts2[0, 1])
+        rex, rey = float(pts2[1, 0]), float(pts2[1, 1])
+        ew, eh = max(16, int(bw * 0.42 * 2)), max(12, int(bh * 0.22 * 2))
+        le_box = (max(0, int(lex - ew)), max(0, int(ley - eh)), min(tw, int(lex + ew)), min(th, int(ley + eh)))
+        re_box = (max(0, int(rex - ew)), max(0, int(rey - eh)), min(tw, int(rex + ew)), min(th, int(rey + eh)))
+        brows_box = (
+            max(0, int((bx + bw * 0.05) * 2)),
+            max(0, int((by + bh * 0.14) * 2)),
+            min(tw, int((bx + bw * 0.95) * 2)),
+            min(th, int((by + bh * 0.46) * 2)),
+        )
+        panels = [
+            (f"{stem}: 800% LEFT EYE (VIEWER LEFT) ORIG vs v4.4", le_box, Image.Resampling.NEAREST),
+            (f"{stem}: 800% RIGHT EYE (VIEWER RIGHT) ORIG vs v4.4", re_box, Image.Resampling.NEAREST),
+            (f"{stem}: 400% BROWS & FOREHEAD MOLE ORIG vs v4.4", brows_box, Image.Resampling.NEAREST),
+            (f"{stem}: 400% CHEST / NAMETAG / UNIFORM ORIG vs v4.4", chest_box, Image.Resampling.NEAREST),
+        ]
+    else:
+        center_box = (int(tw * 0.25), int(th * 0.20), int(tw * 0.75), int(th * 0.60))
+        panels = [
+            (f"{stem}: FULL PORTRAIT ORIG vs v4.4", (0, 0, tw, th), Image.Resampling.LANCZOS),
+            (f"{stem}: CENTER CROP ORIG vs v4.4", center_box, Image.Resampling.NEAREST),
+            (f"{stem}: LOWER CHEST / DETAIL ORIG vs v4.4", chest_box, Image.Resampling.NEAREST),
+            (f"{stem}: FULL PORTRAIT (NO FACE DETECTED)", (0, 0, tw, th), Image.Resampling.LANCZOS),
+        ]
+    for pi, (ptitle, pbox, resamp) in enumerate(panels):
         ri, ci = divmod(pi, 2)
         px = 10 + ci * (pw * 2 + 18)
         py = 8 + ri * (ph + 30)
         draw.text((px, py), ptitle, fill=(130, 248, 175))
-        canvas.paste(im_orig.crop(pbox).resize((pw, ph), Image.Resampling.NEAREST), (px, py + 20))
-        canvas.paste(im_out.crop(pbox).resize((pw, ph), Image.Resampling.NEAREST), (px + pw + 2, py + 20))
+        canvas.paste(im_orig.crop(pbox).resize((pw, ph), resamp), (px, py + 20))
+        canvas.paste(im_out.crop(pbox).resize((pw, ph), resamp), (px + pw + 2, py + 20))
     qa_dir.mkdir(parents=True, exist_ok=True)
     canvas.save(qa_dir / f"qa_v44_800pct_{stem}.png", compress_level=6)
     print(f"[DONE v4.4] {stem} -> {tw}x{th} @ {dpi_2x} DPI in {time.time() - t0:.1f}s!", flush=True)
