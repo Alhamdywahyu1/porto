@@ -1,0 +1,24 @@
+# Secrets & Credentials (NEVER commit!)
+.secret/
+kaggle.json
+.env
+*.pem
+*.key
+
+# Virtualenv & Local Model Weights
+.venv/
+.models/
+
+# Python & Notebook Caches
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+*.tmp
+
+# Client Photos & Audit Renders (keep folder structure via .gitkeep only)
+01_input/*
+!01_input/.gitkeep
+02_selesai/*
+!02_selesai/.gitkeep
+03_audit_qc/*
+!03_audit_qc/.gitkeep
